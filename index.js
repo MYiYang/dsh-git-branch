@@ -5,24 +5,47 @@
  * git itself. This half answers it over one trust-fenced JSON endpoint,
  * `/git-branch/api` (POST `<method>`), and owns every git invocation:
  *
- * - `status`   → `{ isRepo, root?, branch?, detached?, commit?, branches }`
+ * - `status`         → `{ isRepo, root?, branch?, detached?, commit?, branches, worktree }`
  *   for the directory the requested Session currently works in. `branches`
  *   lists local branches (with upstream and ahead/behind data) and remote
- *   branches (name and last commit only).
- * - `checkout` → performs `git checkout <branch>` there and answers the same
- *   status shape after the switch.
- * - `graph`    → `{ root, rows }`, the commit graph of that repository with
- *   lanes pre-computed for the panel's renderer.
+ *   branches (name and last commit only); `worktree` summarises uncommitted
+ *   changes (total / staged / unstaged / untracked / conflicted counts).
+ * - `checkout`       → performs `git checkout <branch>` there and answers the
+ *   same status shape after the switch. A refusal caused by local changes is
+ *   returned as code `dirty-conflict` with `details.files`.
+ * - `checkoutRemote` → checks out a remote-tracking branch as a local tracking
+ *   branch (or switches to the same-named local branch) and answers status.
+ * - `createBranch`   → creates a local branch at HEAD, switches to it and
+ *   answers status; validates the name with `git check-ref-format`.
+ * - `graph`          → `{ root, rows, total, hasMore, scope, skip }`, the commit
+ *   history with lanes pre-computed; accepts `scope: 'head'|'all'`, `skip`
+ *   and `limit` (default 200, max 2000).
+ * - `commit`         → `{ hash, short, parents, author, committer, subject,
+ *   body, files, filesTruncated }` for one commit (read-only).
+ * - `createBranchAt` → creates a local branch at the given commit, switches to
+ *   it and answers the new status shape.
  *
  * The directory is never taken from the request: it is the live Session's
  * working directory (`workingDirectory.get(session)`), falling back to its
- * immutable header `cwd`. The route is fenced by `connection.requestRejection`
- * so only the authenticated Harness page can call it, and it is POST-only so a
- * cross-site form cannot reach it.
+ * immutable header `cwd`. The route is registered with `auth: 'required'`, so
+ * the WebServer admits only authenticated browser credentials before calling
+ * the handler; the handler additionally requires the admitted Peer to be the
+ * owner. It is POST-only so a cross-site form cannot reach it.
  */
-import { GitError, checkoutBranch, readGraph, readStatus, requireDirectory, resolveGitBinary } from './git.js'
+import {
+  GitError,
+  checkoutBranch,
+  checkoutRemoteBranch,
+  createBranch,
+  createBranchAt,
+  readCommitDetail,
+  readGraph,
+  readStatus,
+  requireDirectory,
+  resolveGitBinary,
+} from './git.js'
 
-export const inject = ['webServer', 'sessions', 'connection']
+export const inject = ['webServer', 'sessions']
 
 /** Route family; the method name is the path segment after it. */
 const API_PREFIX = '/git-branch/api'
@@ -42,8 +65,9 @@ function writeJson(res, status, value) {
 }
 
 /** One failure encoded for the Client half. */
-function writeFailure(res, status, code, message) {
-  writeJson(res, status, { ok: false, error: { code, message } })
+function writeFailure(res, status, code, message, details) {
+  const error = details === undefined ? { code, message } : { code, message, details }
+  writeJson(res, status, { ok: false, error })
 }
 
 /** Read and validate the small JSON request body. */
@@ -83,9 +107,9 @@ function sessionDirectory(ctx, sessionId) {
 }
 
 /**
- * Mount the route and the three git operations it exposes.
- * @param ctx - host plugin context (webServer, sessions, and the optional
- * connection/workingDirectory/subprocess services read through `ctx.get`).
+ * Mount the route and the git operations it exposes.
+ * @param ctx - host plugin context (webServer and sessions; the optional
+ * workingDirectory/subprocess services are read through `ctx.get`).
  */
 export function apply(ctx) {
   const gitBinary = () => resolveGitBinary(ctx.get('subprocess'))
@@ -101,19 +125,41 @@ export function apply(ctx) {
       if (typeof branch !== 'string' || branch === '') throw new GitError('branch is required', 'bad-request')
       return checkoutBranch(cwd, branch, { binary: await gitBinary() })
     },
+    async checkoutRemote(payload) {
+      const cwd = sessionDirectory(ctx, payload.sessionId)
+      const branch = payload.branch
+      if (typeof branch !== 'string' || branch === '') throw new GitError('branch is required', 'bad-request')
+      return checkoutRemoteBranch(cwd, branch, { binary: await gitBinary() })
+    },
+    async createBranch(payload) {
+      const cwd = sessionDirectory(ctx, payload.sessionId)
+      const name = payload.name
+      if (typeof name !== 'string' || name === '') throw new GitError('name is required', 'bad-request')
+      return createBranch(cwd, name, { binary: await gitBinary() })
+    },
+    async createBranchAt(payload) {
+      const cwd = sessionDirectory(ctx, payload.sessionId)
+      const name = payload.name
+      const hash = payload.hash
+      if (typeof name !== 'string' || name === '') throw new GitError('name is required', 'bad-request')
+      if (typeof hash !== 'string' || hash === '') throw new GitError('hash is required', 'bad-request')
+      return createBranchAt(cwd, name, hash, { binary: await gitBinary() })
+    },
     async graph(payload) {
       const cwd = sessionDirectory(ctx, payload.sessionId)
-      return readGraph(cwd, { binary: await gitBinary() })
+      return readGraph(cwd, {
+        binary: await gitBinary(),
+        scope: payload.scope,
+        skip: payload.skip,
+        limit: payload.limit,
+      })
     },
-  }
-
-  /** Connection owns deployment trust and authentication for browser routes. */
-  const admits = (req) => {
-    try {
-      return ctx.connection.requestRejection(req) === undefined
-    } catch {
-      return false
-    }
+    async commit(payload) {
+      const cwd = sessionDirectory(ctx, payload.sessionId)
+      const hash = payload.hash
+      if (typeof hash !== 'string' || hash === '') throw new GitError('hash is required', 'bad-request')
+      return readCommitDetail(cwd, hash, { binary: await gitBinary() })
+    },
   }
 
   ctx.effect(
@@ -121,8 +167,12 @@ export function apply(ctx) {
       ctx.webServer.register({
         kind: 'prefix',
         path: API_PREFIX,
-        handler: async (req, res) => {
-          if (!admits(req)) {
+        auth: 'required',
+        handler: async (req, res, peer) => {
+          // WebServer has already admitted the request at `auth: 'required'`
+          // and hands over the admitted Peer. Switching branches mutates the
+          // user's repository, so only the owner may reach these operations.
+          if (peer?.principal?.kind !== 'owner') {
             writeFailure(res, 403, 'forbidden', 'forbidden')
             return
           }
@@ -149,9 +199,16 @@ export function apply(ctx) {
               // Caller-correctable failures are 400; repository state failures
               // (conflicts, unreadable repositories) are 500 and carry git's
               // own reason so the menu can show it.
-              const clientError = ['bad-request', 'bad-directory', 'bad-branch', 'unknown-branch']
+              const clientError = [
+                'bad-request',
+                'bad-directory',
+                'bad-branch',
+                'unknown-branch',
+                'unknown-commit',
+                'branch-exists',
+              ]
               const status = clientError.includes(error.code) ? 400 : 500
-              writeFailure(res, status, error.code, error.message)
+              writeFailure(res, status, error.code, error.message, error.details)
               return
             }
             ctx.logger?.warn?.(`dsh-git-branch: ${method} failed: ${error instanceof Error ? error.message : String(error)}`)

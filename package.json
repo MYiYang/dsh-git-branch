@@ -1,7 +1,7 @@
 {
   "name": "dsh-git-branch-plugin",
-  "version": "0.2.1",
-  "description": "Shows the current Git branch of the session's project in the DSH composer, lists local and remote branches in a table, switches local branches, and opens a read-only commit graph.",
+  "version": "0.3.1",
+  "description": "Shows the current Git branch and worktree state in the DSH composer, provides a searchable branch switcher (local switch, remote checkout as a tracking branch, new branch) and a native right-sidebar commit history tab with details and create-branch-at-commit.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -27,7 +27,7 @@
     "node": ">=22.16.0"
   },
   "scripts": {
-    "test": "node --test test/git.test.js test/graph.test.js test/route.test.js"
+    "test": "node --test test/git.test.js test/graph.test.js test/route.test.js test/client.test.js"
   },
   "keywords": [
     "dsh",
@@ -62,7 +62,8 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-conversation"
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
       ]
     }
   }

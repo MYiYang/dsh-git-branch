@@ -33,8 +33,10 @@ function makeRepository() {
 /**
  * Build a Context stub around the real `apply`, capture the route, and answer
  * one request through it. `directories` maps session id → working directory.
+ * The stub intentionally has no `connection` service: the route must rely on
+ * WebServer authentication and on the Peer passed to its handler.
  */
-function createHarness(directories, options = {}) {
+function createHarness(directories) {
   let apiRoute
   const workingDirectory = {
     get: (session) => directories[session.header.id] ?? directories.default,
@@ -54,9 +56,6 @@ function createHarness(directories, options = {}) {
       if (name === 'subprocess') return { resolveExecutable: async () => 'git' }
       return undefined
     },
-    connection: {
-      requestRejection: () => (options.forbidden === true ? 403 : undefined),
-    },
     webServer: {
       register: (candidate) => {
         if (candidate.kind === 'prefix' && candidate.path === '/git-branch/api') apiRoute = candidate
@@ -67,8 +66,10 @@ function createHarness(directories, options = {}) {
   }
   apply(ctx)
   assert.notEqual(apiRoute, undefined, 'apply must register the /git-branch/api route')
+  assert.equal(apiRoute.auth, 'required', 'the route must require WebServer authentication')
 
-  return async function request(method, pathname, body) {
+  const ownerPeer = { principal: { kind: 'owner' } }
+  return async function request(method, pathname, body, peer = ownerPeer) {
     const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body), 'utf8')]
     const req = {
       method,
@@ -92,7 +93,7 @@ function createHarness(directories, options = {}) {
         settle(this)
       },
     }
-    apiRoute.handler(req, res)
+    apiRoute.handler(req, res, peer)
     const response = await answered
     return { status: response.statusCode, json: JSON.parse(response.body) }
   }
@@ -183,11 +184,13 @@ test('checkout rejects a branch name that is not a local branch', async () => {
   }
 })
 
-test('the route rejects an untrusted request with 403', async () => {
-  const request = createHarness({ s1: tmpdir() }, { forbidden: true })
-  const response = await request('POST', '/git-branch/api/status', { sessionId: 's1' })
-  assert.equal(response.status, 403)
-  assert.equal(response.json.error.code, 'forbidden')
+test('the route accepts only an owner Peer', async () => {
+  const request = createHarness({ s1: tmpdir() })
+  for (const peer of [null, { principal: { kind: 'viewer' } }]) {
+    const response = await request('POST', '/git-branch/api/status', { sessionId: 's1' }, peer)
+    assert.equal(response.status, 403)
+    assert.equal(response.json.error.code, 'forbidden')
+  }
 })
 
 test('the route is POST-only', async () => {
@@ -205,4 +208,112 @@ test('the route answers unknown methods and unknown sessions as errors', async (
   assert.equal(unknownSession.json.error.code, 'bad-request')
   const noBranch = await request('POST', '/git-branch/api/checkout', { sessionId: 's1' })
   assert.equal(noBranch.status, 400)
+})
+
+test('status carries the worktree summary and createBranch creates and switches', async () => {
+  const root = makeRepository()
+  try {
+    const request = createHarness({ s1: root })
+    writeFileSync(join(root, 'README.md'), 'changed\n')
+    const status = await request('POST', '/git-branch/api/status', { sessionId: 's1' })
+    assert.equal(status.json.value.worktree.total, 1)
+    assert.equal(status.json.value.worktree.unstaged, 1)
+    const created = await request('POST', '/git-branch/api/createBranch', { sessionId: 's1', name: 'feat/route' })
+    assert.equal(created.status, 200)
+    assert.equal(created.json.value.branch, 'feat/route')
+    assert.equal(created.json.value.branches.some(branch => branch.name === 'feat/route' && branch.current === true), true)
+    const duplicate = await request('POST', '/git-branch/api/createBranch', { sessionId: 's1', name: 'main' })
+    assert.equal(duplicate.status, 400)
+    assert.equal(duplicate.json.error.code, 'branch-exists')
+    const invalid = await request('POST', '/git-branch/api/createBranch', { sessionId: 's1', name: '--force' })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.json.error.code, 'bad-branch')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dirty checkout returns code dirty-conflict with the file list', async () => {
+  const root = makeRepository()
+  try {
+    git(root, 'checkout', '-q', 'feature/two')
+    writeFileSync(join(root, 'README.md'), 'two\n')
+    git(root, 'commit', '-q', '-am', 'two')
+    git(root, 'checkout', '-q', 'main')
+    writeFileSync(join(root, 'README.md'), 'wip\n')
+    const request = createHarness({ s1: root })
+    const response = await request('POST', '/git-branch/api/checkout', { sessionId: 's1', branch: 'feature/two' })
+    assert.equal(response.status, 500)
+    assert.equal(response.json.ok, false)
+    assert.equal(response.json.error.code, 'dirty-conflict')
+    assert.deepEqual(response.json.error.details.files.map(file => file.path), ['README.md'])
+    assert.equal(typeof response.json.error.message, 'string')
+    assert.match(response.json.error.message, /overwritten/i)
+    assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), 'main')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('checkoutRemote is wired and refuses an unknown remote branch', async () => {
+  const root = makeRepository()
+  try {
+    const request = createHarness({ s1: root })
+    const response = await request('POST', '/git-branch/api/checkoutRemote', { sessionId: 's1', branch: 'origin/missing' })
+    assert.equal(response.status, 400)
+    assert.equal(response.json.error.code, 'unknown-branch')
+    assert.equal((await request('POST', '/git-branch/api/checkoutRemote', { sessionId: 's1' })).status, 400)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('graph accepts scope and limit and commit returns one commit detail', async () => {
+  const root = makeRepository()
+  try {
+    writeFileSync(join(root, 'README.md'), 'two\n')
+    git(root, 'commit', '-q', '-am', 'two')
+    const request = createHarness({ s1: root })
+    const graph = await request('POST', '/git-branch/api/graph', { sessionId: 's1', scope: 'head', limit: 1 })
+    assert.equal(graph.status, 200)
+    assert.equal(graph.json.value.scope, 'head')
+    assert.equal(graph.json.value.rows.length, 1)
+    assert.equal(graph.json.value.total, 2)
+    assert.equal(graph.json.value.hasMore, true)
+    const hash = git(root, 'rev-parse', 'HEAD')
+    const detail = await request('POST', '/git-branch/api/commit', { sessionId: 's1', hash })
+    assert.equal(detail.status, 200)
+    assert.equal(detail.json.value.hash, hash)
+    assert.equal(detail.json.value.subject, 'two')
+    assert.equal(detail.json.value.files[0].path, 'README.md')
+    const bad = await request('POST', '/git-branch/api/commit', { sessionId: 's1', hash: 'nope' })
+    assert.equal(bad.status, 400)
+    assert.equal(bad.json.error.code, 'bad-request')
+    const missing = await request('POST', '/git-branch/api/commit', { sessionId: 's1', hash: '0'.repeat(40) })
+    assert.equal(missing.status, 400)
+    assert.equal(missing.json.error.code, 'unknown-commit')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('createBranchAt is wired and creates a branch at the requested commit', async () => {
+  const root = makeRepository()
+  try {
+    const first = git(root, 'rev-list', '--max-parents=0', 'HEAD')
+    const request = createHarness({ s1: root })
+    const created = await request('POST', '/git-branch/api/createBranchAt', { sessionId: 's1', hash: first, name: 'feat/from-first' })
+    assert.equal(created.status, 200)
+    assert.equal(created.json.value.branch, 'feat/from-first')
+    assert.equal(created.json.value.commit, git(root, 'rev-parse', '--short', 'HEAD'))
+    assert.equal(created.json.value.branches.some(branch => branch.name === 'feat/from-first' && branch.current === true), true)
+    const duplicate = await request('POST', '/git-branch/api/createBranchAt', { sessionId: 's1', hash: first, name: 'main' })
+    assert.equal(duplicate.status, 400)
+    assert.equal(duplicate.json.error.code, 'branch-exists')
+    const badHash = await request('POST', '/git-branch/api/createBranchAt', { sessionId: 's1', hash: 'nope', name: 'feat/nope' })
+    assert.equal(badHash.status, 400)
+    assert.equal(badHash.json.error.code, 'bad-request')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

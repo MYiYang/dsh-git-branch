@@ -4,3 +4,9 @@ npm-debug.log*
 .tmp/
 .DS_Store
 Thumbs.db
+
+# Local analysis, generated audits and screenshots
+docs/bugfix-analysis-*.md
+docs/color-audit.*
+docs/color-verification.json
+docs/preview-*.png
