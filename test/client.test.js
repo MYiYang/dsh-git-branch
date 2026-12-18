@@ -112,3 +112,8 @@ test('missing right-sidebar services degrade without breaking the branch chip', 
   assert.ok(state.occupants.has('conversation.input.left:git-branch'))
   assert.equal(state.occupants.has('sidebar.right.pane.tab:dsh-git-branch-plugin:history'), false)
 })
+
+test('commit file list is a capped independently scrollable region', () => {
+  assert.match(source, /\.dgb-d-files\s*\{[^}]*max-height:\s*132px;[^}]*overflow-y:\s*auto;[^}]*overscroll-behavior:\s*contain;/)
+  assert.match(source, /className:\s*'dgb-d-files',\s*role:\s*'region',\s*tabIndex:\s*0/)
+})

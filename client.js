@@ -548,6 +548,8 @@ body[data-ds-dark-theme] .dgb-seg button.on { background: var(--dgb-layer-3); bo
 .dgb-d-body { margin: 6px 0 0; color: var(--dgb-text); font: inherit; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; }
 .dgb-d-sep { height: 1px; margin: 9px 0 7px; background: var(--dgb-line); }
 .dgb-d-empty { padding: 4px 0; color: var(--dgb-muted); font-size: 11px; }
+.dgb-d-files { max-height: 132px; overflow-y: auto; padding-right: 4px; scrollbar-width: thin; overscroll-behavior: contain; }
+.dgb-d-files:focus-visible { outline: 2px solid var(--dgb-brand); outline-offset: 2px; border-radius: 4px; }
 .dgb-f-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) 62px 74px; align-items: center; gap: 6px; height: 22px; font-size: 11px; }
 .dgb-f-status { color: var(--dgb-muted); font-family: ui-monospace, Consolas, monospace; font-size: 10px; font-weight: 700; }
 .dgb-f-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dgb-text); font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 10.5px; }
@@ -1421,9 +1423,14 @@ body[data-ds-dark-theme] .dgb-seg button.on { background: var(--dgb-layer-3); bo
             }
           }
           const who = `${data.author.name}${data.author.email ? ` <${data.author.email}>` : ''}${formatDate(data.author.time) ? ` · ${formatDate(data.author.time)}` : ''}`
+          const filesSummaryText = tr(t('filesSummary'), { n: data.files.length, add: additions, del: deletions })
           const filesBlock = data.files.length === 0
             ? h('div', { className: 'dgb-d-empty' }, t('filesEmpty'))
-            : h('div', { key: 'files' }, data.files.map(renderFileRow))
+            : h(
+                'div',
+                { key: 'files', className: 'dgb-d-files', role: 'region', tabIndex: 0, 'aria-label': filesSummaryText },
+                data.files.map(renderFileRow),
+              )
           return h(
             'div',
             { className: 'dgb-detail' },
@@ -1445,7 +1452,7 @@ body[data-ds-dark-theme] .dgb-seg button.on { background: var(--dgb-layer-3); bo
             h(
               'div',
               { className: 'dgb-d-foot' },
-              h('span', null, counted > 0 ? tr(t('filesSummary'), { n: data.files.length, add: additions, del: deletions }) : ''),
+              h('span', null, counted > 0 ? filesSummaryText : ''),
               h(
                 'button',
                 { type: 'button', className: 'dgb-btn dgb-btn-soft', onClick: () => openBranchForm(row.hash) },

@@ -1,6 +1,6 @@
 {
   "name": "dsh-git-branch-plugin",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Shows the current Git branch and worktree state in the DSH composer, provides a searchable branch switcher (local switch, remote checkout as a tracking branch, new branch) and a native right-sidebar commit history tab with details and create-branch-at-commit.",
   "type": "module",
   "main": "index.js",
